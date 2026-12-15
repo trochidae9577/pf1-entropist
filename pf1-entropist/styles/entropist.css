@@ -4,3 +4,4 @@
 .entropist-root .library-facet button{font-size:13px;padding:2px 8px}
 .entropist-root .library-facet button[aria-pressed="true"]{background:#1e5755;color:white;border-color:#1e5755}
 .entropist-root .learning-info small{display:block;margin:4px 0}
+.entropist-dialog [hidden],.entropist-card [data-entropist-alternative][hidden]{display:none!important}

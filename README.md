@@ -4,7 +4,7 @@
 
 目标环境为 Foundry VTT 13 build 351、Pathfinder 1 系统 11.11。
 
-## 安装 0.5.0
+## 安装 0.5.6
 
 在 Foundry 设置首页打开「附加模组 → 安装模组」，将以下地址粘贴到「清单 URL」栏并安装。
 
@@ -12,8 +12,8 @@
 https://raw.githubusercontent.com/trochidae9577/pf1-entropist/main/install/module.json
 ```
 
-也可[下载安装包](dist/pf1-entropist-0.5.0.zip)，将其中的文件解压到 Foundry 用户数据目录的 `Data/modules/pf1-entropist/`。在 PF1 世界的「管理模组」中启用。
+也可[下载安装包](dist/pf1-entropist-0.5.6.zip)，将其中的文件解压到 Foundry 用户数据目录的 `Data/modules/pf1-entropist/`。在 PF1 世界的「管理模组」中启用。
 
-0.5.0 支持复合念袭分项伤害、按等级登记新原力、13 级瞬发超念及储念器，并修正注能关联、准备位同步和整夜休息结算。升级后可在每日准备面板补登记旧角色的升级原力。
+0.5.6 支持资料库翻页，合并跨章节重复条目，修正复合念袭的前置匹配和准备位释放。念袭窗口与聊天卡分别列出塑形和性质注能的豁免 DC，已准备的空击注能可以额外附加。
 
 [角色设置和使用说明](pf1-entropist/README.md) · [软件许可](pf1-entropist/LICENSE.txt) · [资料版权说明](pf1-entropist/CONTENT-LICENSE.txt)

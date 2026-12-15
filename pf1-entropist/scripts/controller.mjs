@@ -1,11 +1,12 @@
 import {ID,activePreparation,bufferCapacity,FEAT,ELEMENTS,arrayElements,integer,assert,availableLevel,makeDaily,calculateDC,canPrepare,useSpontaneous,baseBurn,burnCost,matchPrerequisites,talentNames} from './rules.mjs';
 import {readState,actorStats,featCounts,capacities,serializeActor,transact,makeSpell,ensureSpellbook,syncSpellbook,markdown,talentDescription,escapeHTML as e} from './adapter.mjs';
-import {linkInfusionBases,normalizedElements,availablePowers,blastKind,favoredElements,grantedBlasts,infusionAvailability,matchesInfusion,simpleBlasts} from './powers.mjs';
+import {normalizeCatalog,linkInfusionBases,normalizedElements,availablePowers,blastKind,favoredElements,grantedBlasts,learningAssociation,matchesInfusion,simpleBlasts} from './powers.mjs';
 import {saveControls,saveType,targetSnapshots,utilitySave} from './saves.mjs';
 import {boostBases,compositeProfile,profileLabel} from './composites.mjs';
 import {learningAccount,learningRecord} from './learning.mjs';
 import {clearBurn} from './rest.mjs';
 import {renderPanel,updateArrayFields} from './view.mjs';
+import {infusionResolution,infusionPairingIssue} from './infusion-dc.mjs';
 import {blastCost,costSummary,gatherActions,gatherLimit,masterOptions} from './blast-cost.mjs';
 export function ask(title,body,label='确认',onRender){
   return new Promise(resolve=>{let settled=false;const finish=v=>{if(!settled){settled=true;resolve(v);}};
@@ -35,7 +36,7 @@ function burnUpdate(actor,state,stats,amount,buffer=0){
 }
 
 export class Controller{
-  constructor(catalog){this.catalog={...catalog,talents:catalog.talents.map(t=>({...t,elements:normalizedElements(t)}))};linkInfusionBases(this.catalog.talents);this.views=new Set();this.activeBlasts=new Set();}
+  constructor(catalog){this.catalog={...catalog,talents:normalizeCatalog(catalog.talents.map(t=>({...t,elements:normalizedElements(t)})))};linkInfusionBases(this.catalog.talents);this.views=new Set();this.activeBlasts=new Set();}
   async syncBook(actor){
     if(this.nativeBookAvailable===false)return;
     try{await syncSpellbook(actor,this.catalog.talents);}
@@ -52,8 +53,15 @@ export class Controller{
     const render=()=>{const y=root.scrollTop;root.innerHTML=renderPanel(this.model(actor),view.ui);root.scrollTop=y;};view.render=render;
     root.addEventListener('click',async event=>{
       const button=event.target.closest('button');if(!button||button.disabled)return;
+      if(button.dataset.libraryPage){
+        view.ui.page=Number(button.dataset.libraryPage);
+        render();
+        root.querySelector('[data-library-results]')?.scrollIntoView({block:'nearest'});
+        return;
+      }
       if(button.dataset.tab){view.ui.tab=button.dataset.tab;if(button.dataset.source)view.ui.learningSource=button.dataset.source;render();return;}
       if(button.dataset.facet){
+        view.ui.page=1;
         const key=button.dataset.facet,value=button.value;
         const selected=new Set(view.ui[key]);
         if(!value)selected.clear();
@@ -70,7 +78,7 @@ export class Controller{
     });
     root.addEventListener('change',async event=>{
       const el=event.target;
-      if(el.dataset.filter){view.ui[el.dataset.filter]=el.type==='checkbox'?el.checked:el.value;render();return;}
+      if(el.dataset.filter){view.ui.page=1;view.ui[el.dataset.filter]=el.type==='checkbox'?el.checked:el.value;render();return;}
       if(el.matches('[name="array"], [data-array-element]'))updateArrayFields(el.form);
       if(el.matches('[data-favored-focus]'))el.dataset.touched='true';
       if(el.dataset.prepare){try{await this.prepare(actor,el.dataset.prepare,el.value);await this.syncBook(actor);render();}catch(err){notify(err.message);render();}}
@@ -103,11 +111,11 @@ export class Controller{
     const powers=availablePowers(state,stats.level,this.catalog.talents);
     const granted=[...powers.keys()];
     const slots=capacities(actor,state);
-    return {stats,state:{...activePreparation(state,slots),granted},catalog:this.catalog.talents,capacities:slots};
+    return {stats,state:{...activePreparation(state,slots,this.catalog.talents),granted},catalog:this.catalog.talents,capacities:slots};
   }
-  preparedSlot(actor,state,talent){
+  preparedSlot(actor,state,talent,context=this.prepareContext(actor,state)){
     assert(this.owned(actor,talent.id),'该角色未掌握此原力');
-    const context=this.prepareContext(actor,state),active=context.state;
+    const active=context.state;
     const slot=active.prepared[talent.id]??(active.temporary?.id===talent.id?active.temporary.slot:null);
     if(!slot&&state.prepared[talent.id])throw new Error('准备位容量不足，该项暂缓；可调整准备顺序或取消其他准备');
     assert(slot,'尚未准备此原力，也未通过自发原力取得临时资格');
@@ -155,6 +163,8 @@ export class Controller{
     await transact(actor,s=>{
       if(slot===''){delete s.prepared[id];return s;}
       assert(s.heirloom,'准备原力需要同调传承物');
+      assert(s.temporary?.id!==id,'该原力已通过自发原力临时准备，请等到期后再准备');
+      assert(!talent.equivalentIds?.some(other=>other!==id&&(s.prepared[other]||s.temporary?.id===other)),'同一原力的其他收录条目已准备');
       canPrepare(talent,Number(slot),this.prepareContext(actor,s));
       s.prepared[id]=Number(slot);return s;
     });
@@ -168,6 +178,7 @@ export class Controller{
     const learningState=()=>{
       const model=this.model(actor);
       const owned=this.owned(actor,id);
+      assert(owned||!t.equivalentIds?.some(other=>model.learned.includes(other)),'已从另一个元素章节掌握这项原力');
       assert(!owned||(source!=='external'&&!owned.getFlag(ID,'learning')),'该原力已掌握并登记');
       const record=learningRecord(source,t,model.learning);
       assert(t.elements.some(x=>arrayElements(model.state).includes(x)||['通用','泛用'].includes(x)),'原力不属于当前位面组列');
@@ -175,11 +186,12 @@ export class Controller{
       const known=new Set(model.learned);
       const prerequisite=t.prerequisites?matchPrerequisites(t.prerequisites,term=>{
         const matches=this.catalog.talents.filter(entry=>entry.id!==id&&talentNames(entry).includes(term));
+        if(/^任意\s*能量\s*念袭$/.test(term))return [...model.powers.values()].some(g=>blastKind(g.talent)==='energy')||null;
         if(!matches.length)return null;
         return matches.some(entry=>entry.kind==='defense'||(entry.kind==='utility'&&entry.exempt&&entry.name.startsWith('基础'))||known.has(entry.id)||model.powers.has(entry.id));
       }):true;
       assert(prerequisite!==false,`尚未满足学习先决条件（${t.prerequisites}）`);
-      return {record,owned,bookKey:model.state.bookKey,prerequisite,association:infusionAvailability(t,grantedBlasts(model.powers,model.state,actor))};
+      return {record,owned,bookKey:model.state.bookKey,prerequisite,association:learningAssociation(t,grantedBlasts(model.powers,model.state,actor))};
     };
     const initial=learningState();
     const unmatched=initial.association?.usable===false;
@@ -195,6 +207,12 @@ export class Controller{
       const receipt={...record,key:foundry.utils.randomID()};
       if(owned)await actor.updateEmbeddedDocuments('Item',[{_id:owned.id,[`flags.${ID}.learning`]:receipt}]);
       else{
+        // Relearning an item deleted in an older version must not revive its old slot.
+        const raw=actor.getFlag(ID,'state');
+        const saved=typeof raw==='string'?JSON.parse(raw):raw;
+        if(saved?.prepared?.[id]||saved?.temporary?.id===id||saved?.granted?.includes(id)){
+          await actor.update({[`flags.${ID}.state`]:JSON.stringify(readState(actor))});
+        }
         const item=makeSpell(t,bookKey);
         item.flags[ID].learning=receipt;
         await actor.createEmbeddedDocuments('Item',[item]);
@@ -253,7 +271,7 @@ export class Controller{
     assert(actor.isOwner,'没有调用该角色的权限');
     assert(!t.incomplete,'原力正文尚未补齐');
     if(['blast','composite'].includes(t.kind)){
-      return this.blast(actor,blastKind(t),{blastId:id});
+      return this.blast(actor,blastKind(t),{blastId:t.equivalentIds?.[0]??id});
     }
     const state=readState(actor);
     const initialGrant=availablePowers(state,actorStats(actor,state).level,this.catalog.talents).get(id);
@@ -290,10 +308,11 @@ export class Controller{
   }
   availableInfusions(actor,state,blast,base){
     if(!state.heirloom)return [];
+    const context=this.prepareContext(actor,state);
     const ids=new Set([...Object.keys(state.prepared),state.temporary?.id]);
     return this.catalog.talents.filter(talent=>{
       if(!ids.has(talent.id)||!['form','substance'].includes(talent.kind)||!(matchesInfusion(talent,blast)||(base&&matchesInfusion(talent,base))))return false;
-      try{this.preparedSlot(actor,state,talent);return true;}catch{return false;}
+      try{this.preparedSlot(actor,state,talent,context);return true;}catch{return false;}
     });
   }
   async blast(actor,kind,selection={}){
@@ -331,26 +350,64 @@ export class Controller{
     const empty=eligible.find(t=>t.en==='Empty Infusion');
     const form=eligible.filter(t=>t.kind==='form');
     const substance=eligible.filter(t=>t.kind==='substance'&&t!==empty);
+    const grapple=substance.find(t=>t.en==='Grappling Infusion');
+    const maelstrom=substance.find(t=>t.en==='Maelstrom');
     const picker=(list,name,label)=>{
+      if(required===grapple&&grapple&&maelstrom&&name==='substance'){
+        return `<label>擒获注能的用法<select name="substance"><option value="${e(grapple.id)}">搭配塑形注能</option><option value="${e(maelstrom.id)}">搭配大涡流</option></select></label>`;
+      }
       if(required&&list.includes(required))return `<input type="hidden" name="${name}" value="${e(required.id)}"><p>${label} ${e(required.name)}</p>`;
       return `<label>${label}<select name="${name}"><option value="">无</option>${choices(list)}</select></label>`;
     };
     const knownKind=profile?.kind??blastKind(blast)??kind;
     const kindPicker=knownKind?'':'<label>原 PF 念袭动作<select name="kind"><option value="energy">能量念袭</option><option value="physical">物理念袭</option></select></label>';
-    const focusElements=[...new Set(eligible.flatMap(t=>t.elements))];
-    const focusPicker=focusElements.length>1?`<label>多元素注能的本次元素<select name="element"><option value="">按各注能自动判断</option>${focusElements.map(element=>`<option>${e(element)}</option>`).join('')}</select></label>`:'';
-    const emptyPicker=empty?(required===empty?'<input type="hidden" name="empty" value="on">':'<label><input name="empty" type="checkbox">附加空击注能</label>'):'';
+    const focusPicker=['form','substance'].map(kind=>`<label hidden data-focus-kind="${kind}">${kind==='form'?'塑形':'性质'}注能的本次元素<select name="${kind}Element"></select></label>`).join('');
+    const emptyPicker=empty?(required===empty?'<input type="hidden" name="empty" value="on"><p>已附加空击注能，仍可选一种性质注能。</p>':'<label><input name="empty" type="checkbox">附加空击注能</label>'):'';
     const halfPicker=substance.some(t=>t.en.toLowerCase()==='dazzling infusion')?'<label><input name="halfDamage" type="checkbox">炫目注能伤害减半，DC +2</label>':'';
     const metaPicker=`<fieldset><legend>超念</legend>
       <label><input name="empower" type="checkbox" ${stats.level<5?'disabled':''}>强效（5 级，+1 超载）</label>
       <label><input name="maximize" type="checkbox" ${stats.level<9?'disabled':''}>极效（9 级，+2 超载）</label><label><input name="quicken" type="checkbox" ${stats.level<13?'disabled':''}>瞬发（13 级，迅捷动作，+3 超载）</label></fieldset>`;
     const gatherPicker=`<label>念力凝聚${stats.level>=11?'（超聚合）':''}<select name="gather">${Object.entries(gatherActions).map(([key,label])=>`<option value="${key}">${label}（最多减 ${gatherLimit(stats.level,key)} 点）</option>`).join('')}</select></label><small>选择已完成的动作。凝聚需要双手空闲。释放前受伤，手动进行专注检定（DC＝10＋所受伤害＋念袭有效法术等级）；失败则取消念袭，并手动记录本次凝聚原可减免的超载。</small>`;
-    const idsFor=values=>[...new Set([values.form,values.substance,values.empty==='on'?empty?.id:null].filter(Boolean))];
+    const grapplePicker=grapple&&maelstrom&&required!==grapple?'<label hidden data-grapple-picker><input name="grapple" type="checkbox">大涡流附加擒获注能</label>':'';
+    const idsFor=values=>{
+      const extraGrapple=maelstrom&&values.substance===maelstrom.id&&(required===grapple||values.grapple==='on');
+      return [...new Set([values.form,values.substance,extraGrapple?grapple?.id:null,values.empty==='on'?empty?.id:null].filter(Boolean))];
+    };
+    const soundActive=s=>blast.elements.includes('音')&&s.heirloom&&this.catalog.talents.some(t=>{
+      if(t.name!=='音之强度')return false;
+      try{this.preparedSlot(actor,s,t);return true;}catch{return false;}
+    });
+    const soundPreview=soundActive(state);
     const preview=formEl=>{
       const update=()=>{
         const values=Object.fromEntries(new FormData(formEl));
         const ids=idsFor(values);
-        const selected=eligible.filter(t=>ids.includes(t.id));
+        const selected=ids.map(id=>eligible.find(t=>t.id===id)).filter(Boolean);
+        const grappleField=formEl.querySelector('[data-grapple-picker]');
+        if(grappleField){
+          grappleField.hidden=values.substance!==maelstrom.id;
+          if(grappleField.hidden)grappleField.querySelector('input').checked=false;
+        }
+        const halfField=formEl.querySelector('[name=halfDamage]')?.closest('label');
+        if(halfField){
+          halfField.hidden=!selected.some(t=>t.en.toLowerCase()==='dazzling infusion');
+          if(halfField.hidden)halfField.querySelector('input').checked=false;
+        }
+        for(const field of formEl.querySelectorAll('[data-focus-kind]')){
+          const kind=field.dataset.focusKind,select=field.querySelector('select');
+          const talent=selected.find(t=>t.kind===kind&&t!==empty);
+          field.hidden=!talent||talent.elements.length<2||talent.elements.includes('泛用');
+          if(select.dataset.talent!==(talent?.id??'')){
+            select.replaceChildren(new Option('按元素自动判断',''),...(talent?.elements??[]).map(el=>new Option(el,el)));
+            select.dataset.talent=talent?.id??'';
+          }
+          values[select.name]=select.value;
+        }
+        const dc=infusionResolution(selected,state,stats,grant.effectiveLevel,values,soundPreview);
+        const issue=infusionPairingIssue(selected);
+        formEl.querySelector('[data-infusion-dcs]').innerHTML=dc.rows.map(r=>`<p>${e(r.line)}</p>`).join('')+(issue?`<p role="alert">${e(issue)}</p>`:'');
+        const confirm=formEl.closest('.window-content, .modal')?.querySelector('[data-button="ok"],[data-dialog-button="ok"],button.ok');
+        if(confirm)confirm.disabled=!!issue;
         const output=formEl.querySelector('[data-blast-cost]');
         try{
           const cost=blastCost(pricedBlast,selected,stats.level,state.metaMaster,values);
@@ -362,7 +419,7 @@ export class Controller{
       formEl.addEventListener('change',update);
       update();
     };
-    const input=await ask(blast.name,`<p>有效职业等级 ${grant.effectiveLevel}。攻击由已绑定的 PF1 动作执行，注能效果和伤害调整以组合卡为准。</p>${profile?`<p>${e(profile.baseName??blast.name)} · ${e(profileLabel(profile))}</p>`:''}${kindPicker}${picker(form,'form','塑形注能')}${picker(substance,'substance','性质注能')}${emptyPicker}<p data-infusion-cost aria-live="polite"></p>${halfPicker}${focusPicker}${metaPicker}${gatherPicker}${bufferPicker(state,stats.level)}<label>其他超载减免<input name="reduction" type="number" min="0" value="0"></label><label>实际超载覆盖值（留空自动）<input name="burn" type="number" min="0"></label><p data-blast-cost aria-live="polite"></p>`,'打开原 PF 念袭',preview);
+    const input=await ask(blast.name,`<p>有效职业等级 ${grant.effectiveLevel}。攻击由已绑定的 PF1 动作执行，注能效果和伤害调整以组合卡为准。</p>${profile?`<p>${e(profile.baseName??blast.name)} · ${e(profileLabel(profile))}</p>`:''}${kindPicker}${picker(form,'form','塑形注能')}${picker(substance,'substance','性质注能')}${grapplePicker}${emptyPicker}<p data-infusion-cost aria-live="polite"></p>${halfPicker}${focusPicker}<div data-infusion-dcs aria-live="polite"></div>${metaPicker}${gatherPicker}${bufferPicker(state,stats.level)}<label>主动追加超载<input name="extraBurn" type="number" min="0" value="0"></label><label>注能豁免 DC 修正<input name="extraDC" type="number" value="0"></label><label>其他超载减免<input name="reduction" type="number" min="0" value="0"></label><label>实际超载覆盖值（留空自动）<input name="burn" type="number" min="0"></label><p data-blast-cost aria-live="polite"></p>`,'打开原 PF 念袭',preview);
     if(!input)return;
     const current=readState(actor),currentStats=actorStats(actor,current);
     const currentGrant=availablePowers(current,currentStats.level,this.catalog.talents).get(blast.id);
@@ -378,21 +435,13 @@ export class Controller{
       assert(talent,'所选注能已失效或不适用于该念袭');
       return talent;
     });
-    const hasEmpty=infusions.some(t=>t.en==='Empty Infusion');
-    const hasDazzling=infusions.some(t=>t.en.toLowerCase()==='dazzling infusion');
-    const halfDamage=input.halfDamage==='on'&&hasDazzling;
-    const hasSoundIntensity=blast.elements.includes('音')&&this.catalog.talents.some(t=>{
-      if(t.name!=='音之强度'||!current.heirloom)return false;
-      try{this.preparedSlot(actor,current,t);return true;}catch{return false;}
-    });
+    const issue=infusionPairingIssue(infusions);
+    assert(!issue,issue);
     const level=currentGrant.effectiveLevel;
-    const commonDC=(hasEmpty?1+Number(level>=7)+Number(level>=15):0)+Number(hasSoundIntensity);
-    const saves=infusions.filter(t=>t.save&&!/^无\s*$/.test(t.save)).map(t=>{
-      const selectedElement=t.elements.includes(input.element)?input.element:undefined;
-      const other=commonDC+(halfDamage&&t.en.toLowerCase()==='dazzling infusion'?2:0);
-      const dc=calculateDC({talent:t,stats:{...currentStats,level},state:current,focusLevel:currentStats.level,selectedElement,other});
-      return {id:t.id,name:t.name,kind:t.kind,save:t.save,...dc};
-    });
+    const {rows,zero:hasEmpty,half:halfDamage}=infusionResolution(infusions,current,currentStats,level,input,soundActive(current));
+    const failed=rows.find(r=>r.error);if(failed)throw failed.error;
+    const saves=rows.flatMap(r=>r.save?[r.save]:[]);
+    const infusionLines=rows.map(r=>r.line);
     const cost=blastCost(pricedBlast,infusions,currentStats.level,current.metaMaster,input);
     const {meta,metaCost,amount}=cost;
     assert(amount!==null,'超载取决于原力正文，请填写实际超载');
@@ -401,12 +450,12 @@ export class Controller{
     assert(item&&typeof item.use==='function','请先在熵术士设置中绑定原 PF 念袭条目');
     const selectedTargets=targetSnapshots(game.user.targets);
     const chronoLevel=blast.en==='Chrono Blast'?level:0;
-    const special=metaCost||chronoLevel||profile||hasEmpty||halfDamage;
-    const used=special?await item.use({options:{[ID]:{...meta,chronoLevel,profile,zero:hasEmpty,half:halfDamage}}}):await item.use();
+    const special=metaCost||chronoLevel||profile||infusionLines.length;
+    const used=special?await item.use({options:{[ID]:{...meta,chronoLevel,profile,infusionLines,zero:hasEmpty,half:halfDamage}}}):await item.use();
     if(!used||used.err||used.reject||used.shared?.reject)return;
     if(amount||cost.buffer)await transact(actor,s=>burnUpdate(actor,s,actorStats(actor,s),amount,cost.buffer));
-    const saveDetails=saves.map(save=>`<p><b>${e(save.name)} · DC ${save.dc}</b> · ${e(save.save)}</p><p>${e(save.formula)}</p>`).join('');
-    const notes=[hasEmpty?'空击注能令本次伤害为 0。':null,halfDamage?'炫目注能令本次伤害减半。':null,level!==currentStats.level?`传承物缺失，按 ${level} 级结算念袭效果。`:null].filter(Boolean);
+    const saveDetails=rows.map(({line,save})=>`<p><b>${e(line)}</b></p>${save?`<p>${e(save.formula)}</p>`:''}`).join('');
+    const notes=[halfDamage?'炫目注能令本次伤害减半。':null,level!==currentStats.level?`传承物缺失，按 ${level} 级结算念袭效果。`:null].filter(Boolean);
     const targets=used.shared?.targets?targetSnapshots(used.shared.targets):selectedTargets;
     if(profile)notes.push(`${profile.baseName??blast.name} · ${profileLabel(profile)}`);
     for(const [i,attack] of (used.shared?.chatAttacks??[]).entries()){
@@ -448,9 +497,9 @@ export class Controller{
     if(command==='full-array')return this.daily(actor,{fullArray:true});
     if(command==='grant')return transact(actor,s=>{s.granted=(s.granted??[]).includes(id)?s.granted.filter(x=>x!==id):[...(s.granted??[]),id];return s;});
     if(command==='forget'){
-      const t=this.talent(id),answer=await ask('移除已掌握原力',`<p>移除本模组导入的“${e(t.name)}”及其准备记录，原力资料库仍保留正文。</p>`,'移除');if(!answer)return;
-      const item=this.owned(actor,id),receipt=item?.getFlag(ID,'learning');
-      if(receipt&&receipt.source!=='external')await transact(actor,s=>{s.pastLearning=[...(s.pastLearning??[]).filter(r=>r.key!==receipt.key),receipt];return s;});
+      const t=this.talent(id),answer=await ask('移除已掌握原力',`<p>移除本模组导入的“${e(t.name)}”及其准备记录，返还建角或升级名额；已登记的研习花费保留。</p>`,'移除');if(!answer)return;
+      const item=this.owned(actor,id);
+
       if(item)await actor.deleteEmbeddedDocuments('Item',[item.id]);
       return transact(actor,s=>{delete s.prepared[id];s.granted=(s.granted??[]).filter(x=>x!==id);if(s.temporary?.id===id)s.temporary=null;return s;});
     }
@@ -476,6 +525,9 @@ export class Controller{
       const input=await ask('自发原力','<label>填入空置的原力位等级<input name="slot" type="number" min="1" max="9" required></label>');if(!input)return;
       return transact(actor,s=>{
         assert(s.daily&&s.heirloom,'自发原力需要当日专注和同调传承物');
+        assert(featCounts(actor).spontaneous&&actorStats(actor,s).level>=5,'需要熵术士 5 级并取得自发原力');
+        assert(this.owned(actor,id),'尚未学习原力');
+        assert(!s.prepared[id]&&!t.equivalentIds?.some(other=>s.prepared[other]),'该原力已登记普通准备');
         const context=this.prepareContext(actor,s);
         const next=useSpontaneous(context.state,{...context,talent:t,slot:Number(input.slot),time:game.time.worldTime});
         next.granted=s.granted??[];next.prepared=s.prepared;

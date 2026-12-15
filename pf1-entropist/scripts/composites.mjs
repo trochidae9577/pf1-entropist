@@ -23,7 +23,7 @@ async function chooseTypes(t,ask){
     const answer=await ask(t.name,`<label>第一种物理伤害<select name="a">${options(types)}</select></label><label>第二种物理伤害<select name="b">${options([...types.slice(1),types[0]])}</select></label>`);
     if(!answer)return null;
     assert(types.includes(answer.a)&&types.includes(answer.b)&&answer.a!==answer.b,'请选择两种不同的物理伤害');
-    return line.includes('一半')?[[answer.a],[answer.b]]:[[answer.a,answer.b]];
+    return /一半|各半/.test(line)?[[answer.a],[answer.b]]:[[answer.a,answer.b]];
   }
   if(t.en==='Subzero Blast'){
     const value=await ask(t.name,'<label>伤害<select name="type"><option value="cold">寒冷</option><option value="piercing">穿刺</option><option value="both">一半寒冷、一半穿刺</option></select></label>');
@@ -52,7 +52,7 @@ export function boostBases(t,available,level){
   const boost=boosts.get(t.en);
   if(!boost)return [];
   return available.filter(b=>{
-      if(boosts.has(b.en)||b.id==='entropist-array-blast')return false;
+      if((boosts.has(b.en)&&!(boost==='complex'&&!['Negative Admixture','Complex Negative Admixture'].includes(b.en)))||b.id==='entropist-array-blast')return false;
       const kind=blastKind(b);
       if(['positive','negative','complex'].includes(boost)&&kind!=='energy')return false;
       if(t.en==='Positive Admixture'&&b.en==='Positive Blast'||t.en==='Negative Admixture'&&b.en==='Negative Blast')return false;
@@ -83,6 +83,12 @@ export async function compositeProfile(t,available,state,stats,catalog,ask,baseF
     const answer=await ask(t.name,`<label>被强化的念袭<select name="base">${bases.map(b=>`<option value="${e(b.id)}">${e(b.name)}</option>`).join('')}</select></label>`);
     if(!answer)return;
     base=bases.find(b=>b.id===answer.base);assert(base,'基础念袭无效');
+    if(boost==='complex'&&boosts.has(base.en)){
+      const nested=await compositeProfile(base,available,state,stats,catalog,ask);
+      if(!nested)return;
+      const dice=nested.parts.reduce((n,p)=>n+p.n,0);
+      return {...nested,baseId:base.id,baseName:base.name,parts:[...nested.parts,{n:Math.floor(dice/2),d:6,b:0,groups:[['negative']]}]};
+    }
     if(base.kind==='composite'&&boost!=='complex')extra=(baseBurn(base)??0)+(boost==='esoteric'?2:1);
   }
   const groups=await chooseTypes(base,ask);if(!groups)return;
@@ -99,6 +105,6 @@ export async function compositeProfile(t,available,state,stats,catalog,ask,baseF
   if(['positive','negative'].includes(boost))groups.unshift([boost]);
   const b=n*perDie+(kind==='physical'?stats.conMod:Math.floor(stats.conMod/2));
   const parts=[{n,d,b,groups}];
-  if(boost==='complex')parts.push({n:Math.floor(n/2),d:6,b:0,groups:[['negative']]});
+  if(boost==='complex'&&n>=2)parts.push({n:Math.floor(n/2),d:6,b:0,groups:[['negative']]});
   return {kind,extra,parts,baseId:base.id,baseName:base.name};
 }

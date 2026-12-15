@@ -1,4 +1,19 @@
 import {ID,assert} from './rules.mjs';
+import {escapeHTML} from './adapter.mjs';
+
+export function showInfusionDCs(dialog,html){
+  const lines=dialog.useOptions?.[ID]?.infusionLines;
+  if(!lines?.length)return;
+  const root=html[0]??html;
+  const host=root.querySelector('.window-content')??root;
+  host.querySelector('[data-entropist-dcs]')?.remove();
+  const section=document.createElement('div');
+  section.dataset.entropistDcs='';
+  for(const line of lines){
+    const p=document.createElement('p');p.textContent=line;section.append(p);
+  }
+  host.prepend(section);
+}
 
 export function metakinesisCost(level,{empower,maximize,quicken}){
   assert(!empower||level>=5,'强效超念需要熵术士 5 级');
@@ -9,10 +24,15 @@ export function metakinesisCost(level,{empower,maximize,quicken}){
 
 export function configureBlastDamage(use){
   const choice=use.shared.useOptions?.[ID];
-  if(choice?.quicken){
-    use.shared.rollData.action.activation={type:'swift',cost:1};
+  if(choice?.quicken)use.shared.rollData.action.activation={type:'swift',cost:1};
+  if(choice?.quicken||choice?.infusionLines?.length){
     const addNotes=use.addFootnotes.bind(use);
-    use.addFootnotes=async function(){await addNotes();use.shared.templateData.footnotes.push({text:'瞬发超念 · 迅捷动作'});};
+    use.addFootnotes=async function(...args){
+      await addNotes(...args);
+      const notes=use.shared.templateData.footnotes;
+      if(choice.quicken)notes.push({text:'瞬发超念 · 迅捷动作'});
+      for(const line of choice.infusionLines??[])notes.push({text:escapeHTML(line)});
+    };
   }
   if(choice?.chronoLevel)use.shared.rollData[ID]={chronoLevel:choice.chronoLevel};
   if(choice?.profile)use.shared.rollData[ID]={profile:choice.profile};
@@ -72,11 +92,25 @@ export function configureBlastDamage(use){
 
 // PF1 copies the action's roll data for each normal/critical damage roll.
 export function applyChronoDamage(action,rollData,parts){
+  if(!parts.length||(!rollData[ID]?.profile&&!rollData[ID]?.chronoLevel))return;
+  // Preserve native top-level damage terms referencing the Burn resource.
+  const terms=[];
+  let depth=0,start=0;
+  const formula=String(parts[0].base??'');
+  for(let i=0;i<formula.length;i++){
+    const ch=formula[i];
+    if(ch==='('||ch==='[')depth++;
+    if(ch===')'||ch===']')depth--;
+    if(ch==='+'&&!depth){terms.push(formula.slice(start,i).trim());start=i+1;}
+  }
+  terms.push(formula.slice(start).trim());
+  const overflow=terms.filter(term=>term.includes('@resources.classFeat_burn.value'));
+  const extra=overflow.length?' + '+overflow.join(' + '):'';
   const profile=rollData[ID]?.profile;
   if(profile&&parts.length){
     const primary=parts[0];
     parts.splice(0,1,...profile.parts.map((part,i)=>({...primary,extra:i===0?primary.extra:[],
-      base:`${part.n}d${part.d}[念袭分项${i}] + (${part.b})`,damageType:part.groups[0]})));
+      base:`${part.n}d${part.d}[念袭分项${i}] + (${part.b})${i===0?extra:''}`,damageType:part.groups[0]})));
     rollData.action.ability.damage='';
     return;
   }
@@ -84,7 +118,7 @@ export function applyChronoDamage(action,rollData,parts){
   if(!level||!parts.length)return;
   const dice=Math.ceil(level/2);
   const conDamage=Math.floor((rollData.abilities?.con?.mod??0)/2);
-  parts[0].base=`${dice}d4 + (${conDamage})`;
+  parts[0].base=`${dice}d4 + (${conDamage})${extra}`;
   parts[0].damageType=['untyped'];
   // The formula includes Constitution even when the bound action uses another ability.
   rollData.action.ability.damage='';

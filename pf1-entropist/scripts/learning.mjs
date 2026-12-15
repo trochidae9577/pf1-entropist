@@ -2,12 +2,12 @@ import {ID,assert,availableLevel} from './rules.mjs';
 
 export function learningAccount(actor,state,stats){
   const records=new Map();
-  for(const record of [...(state.pastLearning??[]),...Array.from(actor.items,i=>i.getFlag(ID,'learning'))]){
+  for(const record of [...(state.pastLearning??[]).filter(r=>r.source==='study'),...Array.from(actor.items,i=>i.getFlag(ID,'learning'))]){
     if(record?.key)records.set(record.key,record);
   }
   const entries=[...records.values()];
   const initial=entries.filter(r=>r.source==='initial');
-  const quota=initial[0]?.quota??Math.max(0,3+stats.conMod);
+  const quota=initial[0]?.quota??state.pastLearning?.find(r=>r.source==='initial')?.quota??Math.max(0,3+stats.conMod);
   const levels=Array.from({length:Math.max(0,stats.level-1)},(_,i)=>i+2).filter(n=>!entries.some(r=>r.source==='upgrade'&&r.level===n));
   const hours=entries.reduce((sum,r)=>sum+(r.hours??0),0);
   const gold=entries.reduce((sum,r)=>sum+(r.gold??0),0);

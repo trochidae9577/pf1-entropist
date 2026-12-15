@@ -1,5 +1,5 @@
 export const ID = 'pf1-entropist';
-export const VERSION = '0.5.0';
+export const VERSION = '0.5.6';
 export const ELEMENTS = ['气','土','火','水','以太','光','时间','虚空','毒','音','脏腑','木'];
 export const ARRAYS = {elemental:['气','土','火','水'],esoteric:['以太','光','时间','虚空'],material:['毒','音','脏腑','木']};
 export const ARRAY_NAMES = {elemental:'元素组列',esoteric:'奥秘组列',material:'物质组列'};
@@ -82,15 +82,21 @@ export function calculateDC({talent,stats,state,focusLevel=stats.level,adaptive=
   const heightened=kind==='utility'&&!adaptive&&Number.isFinite(Number(slot))?Math.max(0,Number(slot)-t):0;
   const effectiveCompetence=Math.max(heightened,Number(competence)||0);
   const dc=10+levelTerm+attr+focus.modifier+effectiveCompetence+(Number(other)||0);
-  return {dc,levelTerm,attribute:kind==='form'?'敏捷':'体质',attributeMod:attr,focus, heightened,competence:effectiveCompetence,other:Number(other)||0,cl:Math.max(1,k+focus.modifier),formula:`10 + ${levelTerm}（等级） + ${attr}（${kind==='form'?'敏捷':'体质'}） ${focus.modifier>=0?'+':'−'} ${Math.abs(focus.modifier)}（专注） + ${effectiveCompetence}（表现） + ${Number(other)||0}（其他）`};
+  const levelLabel=kind==='utility'&&adaptive?`适应性通用原力，职业 ${k} 级取半向下`:'等级';
+  return {dc,levelTerm,attribute:kind==='form'?'敏捷':'体质',attributeMod:attr,focus, heightened,competence:effectiveCompetence,other:Number(other)||0,cl:Math.max(1,k+focus.modifier),formula:`10 + ${levelTerm}（${levelLabel}） + ${attr}（${kind==='form'?'敏捷':'体质'}） ${focus.modifier>=0?'+':'−'} ${Math.abs(focus.modifier)}（专注） + ${effectiveCompetence}（表现） + ${Number(other)||0}（其他）`};
 }
 // Keep overflow selections in the saved plan so capacity recovery restores them.
-export function activePreparation(state,capacities){
+export function activePreparation(state,capacities,catalog=[]){
   const left={...capacities},prepared={};
+  const occupied=new Set();
   for(const [id,slot] of Object.entries(state.prepared)){
-    if(left[slot]>0){prepared[id]=slot;left[slot]--;}
+    if(!left[slot]||occupied.has(id))continue;
+    prepared[id]=slot;
+    left[slot]--;
+    const versions=catalog.find(t=>t.id===id)?.equivalentIds??[id];
+    for(const version of versions)occupied.add(version);
   }
-  const temporary=state.temporary&&left[state.temporary.slot]>0?state.temporary:null;
+  const temporary=state.temporary&&!occupied.has(state.temporary.id)&&!state.prepared[state.temporary.id]&&left[state.temporary.slot]>0?state.temporary:null;
   return {...state,prepared,temporary};
 }
 

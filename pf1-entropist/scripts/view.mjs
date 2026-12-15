@@ -1,7 +1,7 @@
 import {masterOptions} from './blast-cost.mjs';
 import {activePreparation,bufferCapacity,VERSION,ELEMENTS,ARRAY_NAMES,LABELS,arrayElements,calculateDC,availableLevel,focusModifier,burnLabel} from './rules.mjs';
 import {escapeHTML as e} from './adapter.mjs';
-import {favoredElements,grantedBlasts,infusionAvailability,simpleBlasts} from './powers.mjs';
+import {favoredElements,grantedBlasts,learningAssociation,infusionAvailability,simpleBlasts} from './powers.mjs';
 const option=(value,label,selected)=>`<option value="${e(value)}" ${String(value)===String(selected)?'selected':''}>${e(label)}</option>`;
 function field(name,label,value,type='text'){return `<label>${label}<input name="${name}" type="${type}" value="${e(value)}"></label>`;}
 function filterGroup(key,label,choices,selected){
@@ -26,15 +26,24 @@ export function updateArrayFields(form){
 }
 export function renderPanel(model,ui={}){
   const {actor,state,stats,feats,catalog,capacities:slots,error}=model;
-  const active=activePreparation(state,slots??{});
+  const active=activePreparation(state,slots??{},catalog.talents);
   const arr=arrayElements(state),owned=new Set(model.learned),filter=ui.search??'';
   const elements=ui.elements??[],kinds=ui.kinds??[],levels=ui.levels??[];
   const matches=ui.tab==='library'?catalog.talents.filter(t=>
+    (!t.equivalentIds||t.id===(t.equivalentIds.find(id=>owned.has(id))??t.equivalentIds[0]))&&
     (!elements.length||libraryElements(t).some(el=>elements.includes(el)))&&
     (!kinds.length||kinds.includes(t.kind))&&(!levels.length||levels.includes(String(t.level??'动态')))&&
     (!filter||[t.name,t.en,...(t.aliases??[])].join(' ').toLowerCase().includes(filter.toLowerCase()))&&
     (!ui.learnedOnly||owned.has(t.id))):[];
-  const rows=matches.slice(0,120);
+  const pageSize=120;
+  const pages=Math.ceil(matches.length/pageSize);
+  const page=Math.max(1,Math.min(ui.page??1,pages));
+  const rows=matches.slice((page-1)*pageSize,page*pageSize);
+  const pager=pages>1?`<div class="toolbar">
+    <button type="button" data-library-page="${page-1}" ${page===1?'disabled':''}>上一页</button>
+    <span>第 ${page} / ${pages} 页</span>
+    <button type="button" data-library-page="${page+1}" ${page===pages?'disabled':''}>下一页</button>
+  </div>`:'';
   const focus=state.heirloom?(state.daily?.element??'尚未掷骰'):'传承物缺失';
   const summary=arr.map(el=>`${el} ${focusModifier(state,el,stats.level)>=0?'+':''}${focusModifier(state,el,stats.level)}`).join(' · ');
   const attacks=model.attacks??[];
@@ -44,11 +53,12 @@ export function renderPanel(model,ui={}){
   const source=ui.learningSource??'external';
   const sourceValid=!source.startsWith('upgrade-')||learning.levels.includes(Number(source.slice(8)));
   const learningSource=sourceValid?source:'external';
-  const known=catalog.talents.filter(t=>owned.has(t.id));
+  const known=catalog.talents.filter(t=>owned.has(t.id))
+    .sort((a,b)=>(a.level??Infinity)-(b.level??Infinity));
   const powers=[...model.powers.values()];
   const blasts=grantedBlasts(model.powers,state,actor);
   function learningInfo(t){
-    const info=infusionAvailability(t,blasts);
+    const info=learningAssociation(t,blasts);
     const prereq=t.prerequisites?`<small>学习先决条件：${e(t.prerequisites)}</small>`:'';
     const association=info?`<small>关联念袭：${e(info.required)}</small><small>${e(info.text)}</small>`:'';
     return prereq||association?`<div class="learning-info">${prereq}${association}</div>`:'';
@@ -81,12 +91,27 @@ export function renderPanel(model,ui={}){
     ${learning.levels.length?`<button data-tab="library" data-source="upgrade-${learning.levels.at(-1)}">选择升级原力 · ${learning.levels.length} 个名额待登记</button>`:''}
     <h3>已掌握原力 <small>${known.length} 项</small></h3>
     ${known.length?`<div class="talent-table"><table><thead><tr><th>原力</th><th>类别／等级</th><th>准备位</th><th>基准 DC</th><th>操作</th></tr></thead><tbody>${known.map(t=>{
-      const slot=state.prepared[t.id],temp=state.temporary?.id===t.id;let dc='—';
-      try{if(!t.incomplete&&!t.exempt&&!['blast','composite'].includes(t.kind))dc=calculateDC({talent:t,stats,state,slot:slot??(temp?state.temporary.slot:undefined),adaptive:!!feats.adaptive}).dc;}catch{dc='需选择元素';}
+      const slot=state.prepared[t.id],temp=state.temporary?.id===t.id;
+      const activeSlot=active.prepared[t.id]??(active.temporary?.id===t.id?active.temporary.slot:null);
+      const paused=(slot||temp)&&!activeSlot;
+      let dc='—';
+      const noSave=/^(?:无|否)(?:$|\s+你)/.test(t.save?.trim()??'');
+      try{
+        if(!noSave&&!paused&&!t.incomplete&&!t.exempt&&!['blast','composite'].includes(t.kind)){
+          dc=calculateDC({talent:t,stats,state,slot:activeSlot,adaptive:!!feats.adaptive}).dc;
+        }
+      }catch{dc='需选择元素';}
       const info=infusionAvailability(t,blasts);
-      const reason=info?(!slot&&!temp?'尚未准备':!info.usable?info.text:''):'';
+      let reason='';
+      if(!t.exempt&&['utility','form','substance'].includes(t.kind)){
+        if(!state.heirloom)reason='缺少同调传承物';
+        else if(!state.daily)reason='尚未确定流转专注';
+        else if(paused)reason='该准备位暂不可用';
+        else if(!activeSlot)reason='尚未准备';
+        else if(info&&!info.usable)reason=info.text;
+      }
       const granted=(state.granted??[]).includes(t.id);
-      return `<tr><td><button class="text-link" data-do="detail" data-id="${t.id}">${e(t.name)}</button>${slot&&!active.prepared[t.id]?'<small>容量不足，暂缓准备</small>':temp?'<small>临时可用</small>':''}</td><td>${e(LABELS[t.kind])}／${t.level??'动态'}</td><td>${t.exempt?`<button data-do="grant" data-id="${t.id}">${granted?'已启用资格':'启用资格'}</button>`:!['blast','composite','infusion'].includes(t.kind)?`<select data-prepare="${t.id}">${option('','未准备',slot??'')}${slot&&!slots?.[slot]?option(slot,`${slot} 级位（暂缓）`,slot):''}${Object.keys(slots??{}).filter(s=>slots[s]>0&&s>=t.level).map(s=>option(s,`${s} 级位`,slot)).join('')}</select>`:'关联原念袭'}</td><td>${dc}</td><td><button data-do="cast" data-id="${t.id}" ${reason?'disabled':''}>调用</button>${info?`<small title="关联念袭：${e(info.required)}">${e(reason||info.text)}</small>`:''}${feats.spontaneous&&!slot&&!t.exempt&&!['blast','composite'].includes(t.kind)?`<button data-do="spontaneous" data-id="${t.id}">自发</button>`:''}<button data-do="forget" data-id="${t.id}" title="移除本模组原力条目">移除</button></td></tr>`;
+      return `<tr><td><button class="text-link" data-do="detail" data-id="${t.id}">${e(t.name)}</button>${paused?'<small>容量不足，暂缓准备</small>':temp?`<small>自发原力 · ${activeSlot} 级位</small>`:''}</td><td>${e(LABELS[t.kind])}／${t.level??'动态'}</td><td>${t.exempt?`<button data-do="grant" data-id="${t.id}">${granted?'已启用资格':'启用资格'}</button>`:!['blast','composite','infusion'].includes(t.kind)?`<select data-prepare="${t.id}" ${temp?'disabled':''}>${option('',temp?'临时准备':'未准备',slot??'')}${slot&&!slots?.[slot]?option(slot,`${slot} 级位（暂缓）`,slot):''}${Object.keys(slots??{}).filter(s=>slots[s]>0&&s>=t.level).map(s=>option(s,`${s} 级位`,slot)).join('')}</select>`:'关联原念袭'}</td><td>${dc}</td><td><button data-do="cast" data-id="${t.id}" ${reason?'disabled':''}>调用</button>${info||reason?`<small title="${info?'关联念袭：'+e(info.required):''}">${e(reason||info.text)}</small>`:''}${feats.spontaneous&&stats.level>=5&&!state.temporary&&!slot&&!t.exempt&&!['blast','composite'].includes(t.kind)?`<button data-do="spontaneous" data-id="${t.id}">自发</button>`:''}<button data-do="forget" data-id="${t.id}" title="移除本模组原力条目">移除</button></td></tr>`;
     }).join('')}</tbody></table></div>`:'<p class="empty">先到原力资料库学习原力。升级不会自动添加已知原力。</p>'}
     <h3>原有念袭</h3><div class="toolbar"><button data-do="blast" data-kind="energy">调用已绑定能量念袭</button><button data-do="blast" data-kind="physical">调用已绑定物理念袭</button></div><p class="hint">先选择可用念袭和注能，再使用原 PF 攻击。注能的豁免和效果见组合卡。</p>
   </section>`:''}
@@ -94,7 +119,7 @@ export function renderPanel(model,ui={}){
   ${filterGroup('elements','元素',['泛用',...ELEMENTS,'心灵'].map(x=>[x,x]),elements)}
   ${filterGroup('kinds','类别',Object.entries(LABELS),kinds)}
   ${filterGroup('levels','原力等级',[...Array.from({length:9},(_,i)=>[String(i+1),`${i+1} 级`]),['动态','动态等级']],levels)}
-  <p class="hint"><b>匹配 ${matches.length} 项</b>${matches.length>120?'，显示前 120 项':''}。${matches.length===0?'请放宽筛选条件。':''}“仅索引”不能自动施放。</p><div class="cards">${rows.map(t=>`<article><h3>${e(t.name)}</h3><small>${e(t.en)} · ${e(t.elements.join('／'))}</small><p>${e(LABELS[t.kind])} · ${t.level??'动态'} 级 · 超载 ${e(burnLabel(t))}</p>${learningInfo(t)}<span class="badge">${t.incomplete?'仅索引':'正文可查 · 效果手动'}</span><div><button data-do="detail" data-id="${t.id}">规则正文</button><button data-do="learn" data-source="${e(learningSource)}" data-id="${t.id}" ${(owned.has(t.id)&&(learningSource==='external'||Array.from(actor.items).some(i=>i.getFlag("pf1-entropist","talentId")===t.id&&i.getFlag("pf1-entropist","learning"))))||t.incomplete?'disabled':''}>${owned.has(t.id)?(learningSource==='external'?'已掌握':'登记来源'):'学习／导入'}</button></div></article>`).join('')}</div></section>`:''}
+  <p class="hint" data-library-results>匹配 ${matches.length} 项${matches.length===0?'，请放宽筛选条件。':''}</p>${pager}<div class="cards">${rows.map(t=>`<article><h3>${e(t.name)}</h3><small>${e(t.en)} · ${e(t.elements.join('／'))}</small><p>${e(LABELS[t.kind])} · ${t.level??'动态'} 级 · 超载 ${e(burnLabel(t))}</p>${learningInfo(t)}<span class="badge">${t.incomplete?'仅索引':'正文可查 · 效果手动'}</span><div><button data-do="detail" data-id="${t.id}">规则正文</button><button data-do="learn" data-source="${e(learningSource)}" data-id="${t.id}" ${(owned.has(t.id)&&(learningSource==='external'||Array.from(actor.items).some(i=>i.getFlag("pf1-entropist","talentId")===t.id&&i.getFlag("pf1-entropist","learning"))))||t.incomplete?'disabled':''}>${owned.has(t.id)?(learningSource==='external'?'已掌握':'登记来源'):'学习／导入'}</button></div></article>`).join('')}</div>${pager}</section>`:''}
   ${ui.tab==='settings'?`<section><form data-form="settings"><label>位面组列<select name="array">${Object.entries(ARRAY_NAMES).map(([v,n])=>option(v,n,state.array)).join('')}${option('custom','自定义组列',state.array)}</select></label><fieldset data-custom-array ${state.array==='custom'?'':'hidden'}><legend>自定义 D4 对应</legend><div class="form-grid">${customFields}</div></fieldset><p class="hint">更改组列后需重新确定流转专注。移出组列的原力会解除准备。</p><div class="form-grid"><label>绑定职业<select name="classId">${option('','自动识别操念使',state.classId)}${model.classes.map(c=>option(c.id,c.name,state.classId)).join('')}</select></label>${field('levelOverride','手动职业等级（留空自动）',state.levelOverride??'','number')}${favoredField(0,7)}${favoredField(1,15)}${masterPicker}${selectAttack('energy','能量念袭条目',state.binding.energy)}${selectAttack('physical','物理念袭条目',state.binding.physical)}${field('extraSlots','额外原力位分配（例：1,2）',state.extraSlots.join(','))}<label><input type="checkbox" name="heirloom" ${state.heirloom?'checked':''}>持有同调传承物</label></div><button type="submit">保存并确认偏好专注</button></form>
   ${favoredBlastFields.length?`<h3>偏好专注的简易念袭</h3><form data-form="favored-blasts"><div class="form-grid">${favoredBlastFields.join('')}</div>${favoredBlastFields.some(field=>field.startsWith('<label>'))?'<button type="submit">确认偏好念袭</button>':''}</form>`:''}
   <h3>专长</h3><div class="toolbar">${catalog.feats.map((f,i)=>`<button data-do="feat" data-id="${f.id}">添加${featNames[i]}</button>`).join('')}</div><p>额外原力位 × ${feats.extra} · 自发原力 ${feats.spontaneous?'已取得':'未取得'}（今日已用 ${state.spontaneousUsed} 次） · 适应性通用原力 ${feats.adaptive?'已取得':'未取得'}</p><div class="toolbar"><button data-do="book">接入体质准备法术书</button><button data-do="feature">导入熵术士职业说明</button><button data-do="macros">建立快捷宏</button></div></section>`:''}

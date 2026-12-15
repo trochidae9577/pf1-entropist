@@ -1,5 +1,10 @@
-import {ID,activePreparation,DEFAULT_STATE,FEAT,availableLevel,slotCapacity,assert,burnLabel} from './rules.mjs';
+import {ID,calculateDC,activePreparation,DEFAULT_STATE,FEAT,availableLevel,slotCapacity,assert,burnLabel} from './rules.mjs';
+import {saveType,standardSave} from './utility-save.mjs';
 const queues=new Map();
+export function nativeBurnItem(actor){
+  const feats=Array.from(actor.items??[]).filter(i=>i.type==='feat');
+  return feats.find(i=>i.system?.tag==='classFeat_burn')??feats.find(i=>i.system?.uses&&(/^(Burn|超载)(?:\s*[（(].*?[）)])?$/i.test(i.name)||i.sourceId?.endsWith('.GJQ0VVH3rishb9X1')));
+}
 export function readState(actor){
   const raw=actor.getFlag(ID,'state');let data={};
   try{data=typeof raw==='string'?JSON.parse(raw):(raw??{});}catch{throw new Error('熵术士设置无法读取，请保留角色备份后检查');}
@@ -12,7 +17,14 @@ export function readState(actor){
     delete state.blasts;
     state.schema=DEFAULT_STATE.schema;
   }
-  if(state.temporary&&state.temporary.expires<=(globalThis.game?.time?.worldTime??0))state.temporary=null;
+  // Native sheet deletions can bypass the panel. Ignore stale entries even for older actors.
+  const owned=new Set(Array.from(actor.items??[],item=>item.getFlag?.(ID,'talentId')).filter(Boolean));
+  for(const id of Object.keys(state.prepared))if(!owned.has(id))delete state.prepared[id];
+  state.granted=(state.granted??[]).filter(id=>owned.has(id));
+  if(state.temporary&&(!owned.has(state.temporary.id)||state.prepared[state.temporary.id]||
+    state.temporary.expires<=(globalThis.game?.time?.worldTime??0)))state.temporary=null;
+  const native=nativeBurnItem(actor)?.system.uses?.value;
+  if(Number.isFinite(native)&&state.nativeBurnPending==null)state.burn=state.nativeBurnLinked?native:Math.max(state.burn??0,native);
   return state;
 }
 export function actorStats(actor,state=readState(actor)){
@@ -33,7 +45,22 @@ export function actorStats(actor,state=readState(actor)){
 }
 export function featCounts(actor){
   const count={extra:0,spontaneous:0,adaptive:0};
-  for(const item of actor.items??[])if(item.type==='feat')for(const [key,id]of Object.entries(FEAT))if(item.getFlag(ID,'featId')===id)count[key]++;
+  for(const item of actor.items??[]){
+    if(item.type!=='feat')continue;
+    const flag=item.getFlag(ID,'featId');
+    for(const [key,id] of Object.entries(FEAT))if(flag===id)count[key]++;
+    if(flag)continue;
+    // PF1 compendium imports and manually created feats have no module flag.
+    const name=(item.name??'').normalize('NFKC').toLowerCase().replace(/[\s()｜|/·—-]+/g,'');
+    const tag=(item.system?.tag??'').toLowerCase();
+    for(const [key,cn,en] of [
+      ['adaptive','适应性通用原力','adaptiveutility'],
+      ['spontaneous','自发原力','spontaneoustalent'],
+      ['extra','额外原力位','extrawildtalentslot']
+    ]){
+      if([cn,en,cn+en,en+cn].includes(name)||tag.replace(/^feat_/,'').replace(/[-_]/g,'')===en)count[key]++;
+    }
+  }
   return count;
 }
 export function capacities(actor,state=readState(actor),validateAllocation=false){
@@ -56,11 +83,20 @@ export async function serializeActor(actor,operation){
 }
 export async function transact(actor,operation){
   return serializeActor(actor,async()=>{
-    const state=readState(actor),result=await operation(state);
+    const state=readState(actor),previous=state.burn,result=await operation(state);
     if(!result)return;
     const updated=result.state??result;
+    const item=nativeBurnItem(actor);
+    const sync=item&&(updated.nativeBurnPending!=null||previous!==updated.burn||(!updated.nativeBurnLinked&&updated.burn>0));
+    if(sync)updated.nativeBurnPending=updated.burn;
     const patch={[`flags.${ID}.state`]:JSON.stringify(updated),...(result.patch??{})};
-    await actor.update(patch);return updated;
+    await actor.update(patch);
+    if(sync){
+      if(item.system.uses.value!==updated.burn)await item.update({'system.uses.value':updated.burn});
+      updated.nativeBurnLinked=true;delete updated.nativeBurnPending;
+      await actor.update({[`flags.${ID}.state`]:JSON.stringify(updated)});
+    }
+    return updated;
   });
 }
 export function escapeHTML(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -90,7 +126,12 @@ export async function cleanImportedTalentDescriptions(actor,catalog=[]){
       return sourceLabel.test(inner.replace(/<[^>]*>/g,'').trim())?'':paragraph;
     });
     const talent=catalog.find(entry=>entry.id===id);
-    if(talent)cleaned=normalizeBurnField(cleaned,talent);
+    if(talent){
+      cleaned=normalizeBurnField(cleaned,talent);
+      if(talent.originalSave)cleaned=cleaned.replace(escapeHTML(talent.originalSave),escapeHTML(talent.save));
+      if(talent.originalAssociated)cleaned=cleaned.replace(escapeHTML(talent.originalAssociated),escapeHTML(talent.associated));
+      if(talent.originalPrerequisites)cleaned=cleaned.replace(escapeHTML(talent.originalPrerequisites),escapeHTML(talent.prerequisites||'无'));
+    }
     if(cleaned!==description)updates.push({_id:item.id,'system.description.value':cleaned});
   }
   if(updates.length)await actor.updateEmbeddedDocuments('Item',updates);
@@ -141,9 +182,35 @@ function checkBook(actor,key,book,requireName=true){
   assert(!foreign,'该法术书含有其他法术，请先为熵术士留出独立法术书');
 }
 
+// PF1 restores all spellbooks in one operation. Keep the Entropist's unlimited-use
+// preparations at their planned counts when native rest writes embedded spells.
+export function restBook(actor,options,update,items,catalog){
+  if(!options.restoreDailyUses||!actor.getFlag(ID,'state'))return;
+  const state=readState(actor),key=state.bookKey,book=actor.system.attributes?.spells?.spellbooks?.[key];
+  if(!book?.inUse||book.name!=='熵术士原力')return;
+  if(Array.from(actor.items).some(i=>i.type==='spell'&&i.system.spellbook===key&&!i.getFlag(ID,'talentId')))return;
+  const slots=capacities(actor,state),active=activePreparation(state,slots,catalog);
+  for(const [path,value] of Object.entries(bookProjection(key,slots)))foundry.utils.setProperty(update,path,value);
+  const seen=new Set();
+  for(const item of actor.items){
+    const id=item.getFlag(ID,'talentId');
+    if(!id||item.system.spellbook!==key)continue;
+    const t=catalog.find(t=>t.id===id);if(!t)continue;
+    const count=Number(!!(!seen.has(id)&&state.heirloom&&!t.exempt&&(active.prepared[id]||active.temporary?.id===id)));
+    seen.add(id);
+    const slot=active.prepared[id]??active.temporary?.slot;
+    const change=items.find(i=>i._id===item.id)??{_id:item.id};
+    for(const [prop,value] of Object.entries({slotCost:count,level:count?slot:t.level??0})){delete change['system.'+prop];foundry.utils.setProperty(change,'system.'+prop,value);}
+    for(const prop of ['value','max']){
+      delete change['system.preparation.'+prop];
+      foundry.utils.setProperty(change,'system.preparation.'+prop,count);
+    }
+    if(!items.includes(change))items.push(change);
+  }
+}
 function bookProjection(key,slots){
   const path=`system.attributes.spells.spellbooks.${key}`;
-  const patch={[`${path}.autoSpellLevelCalculation`]:false,[`${path}.autoSpellLevels`]:false,[`${path}.spellPreparationMode`]:'prepared',[`${path}.ability`]:'con',[`${path}.domainSlotValue`]:0,[`${path}.spellPoints.useSystem`]:false};
+  const patch={[`${path}.autoSpellLevelCalculation`]:false,[`${path}.autoSpellLevels`]:false,[`${path}.spellPreparationMode`]:'prepared',[`${path}.ability`]:'con',[`${path}.baseDCFormula`]:'10 + @sl + @ablMod',[`${path}.domainSlotValue`]:0,[`${path}.spellPoints.useSystem`]:false};
   for(let rank=0;rank<=9;rank++)patch[`${path}.spells.spell${rank}.base`]=slots[rank]??0;
   return patch;
 }
@@ -157,22 +224,40 @@ export async function syncSpellbook(actor,catalog){
     if(!book?.inUse)return;
     checkBook(actor,key,book);
     const slots=capacities(actor,state);
-    const activeState=activePreparation(state,slots);
+    const activeState=activePreparation(state,slots,catalog);
     const bookPatch=bookProjection(key,slots);
     const prefix=`system.attributes.spells.spellbooks.${key}.`;
-    const changed=Object.fromEntries(Object.entries(bookPatch).filter(([path,value])=>path.slice(prefix.length).split('.').reduce((parent,part)=>parent?.[part],book)!==value));
-    const updates=[];
+    const sourceBook=actor._source?.system?.attributes?.spells?.spellbooks?.[key]??book;
+    const changed=Object.fromEntries(Object.entries(bookPatch).filter(([path,value])=>path.slice(prefix.length).split('.').reduce((parent,part)=>parent?.[part],sourceBook)!==value));
+    const seen=new Set(),updates=[],stats=actorStats(actor,state),adaptive=!!featCounts(actor).adaptive;
     for(const item of actor.items){
       const talent=catalog.find(t=>t.id===item.getFlag(ID,'talentId'));
       if(item.type!=='spell'||!talent)continue;
       const exempt=talent.exempt||['blast','composite','defense'].includes(talent.kind);
       const prepared=activeState.prepared[talent.id]??(activeState.temporary?.id===talent.id?activeState.temporary.slot:null);
-      const active=!exempt&&state.heirloom&&slots[prepared]>0;
+      const active=!seen.has(talent.id)&&!exempt&&state.heirloom&&slots[prepared]>0;
+      seen.add(talent.id);
       const rank=active?prepared:talent.level??0;
       const count=active?1:0;
       const data=item.system;
-      if(data.spellbook===key&&data.level===rank&&data.atWill===exempt&&data.slotCost===1&&!data.domain&&data.preparation?.max===count&&data.preparation?.value===count)continue;
-      updates.push({_id:item.id,'system.spellbook':key,'system.level':rank,'system.atWill':exempt,'system.slotCost':1,'system.domain':false,'system.preparation.max':count,'system.preparation.value':count});
+      const actions=item._source?.system?.actions??data.actions;
+      let actionPatch={};
+      if(actions?.length===1&&['utility','form','substance'].includes(talent.kind)){
+        let offset='';
+        try{
+          const {dc}=calculateDC({talent,stats,state,adaptive,slot:active?rank:undefined});
+          offset=String(dc-10-rank-stats.conMod);
+        }catch{/* Multiple possible focus elements require a selection at use time. */}
+        const action=actions[0],current=action.save??{};
+        const knownSave=standardSave(talent);
+        const type=knownSave?(offset!==''?saveType(knownSave):''):(current.type??'');
+        const dc=type?offset:'';
+        if((current.type??'')!==type||String(current.dc??'')!==dc){
+          actionPatch={'system.actions':[{...action,save:{...current,type,dc}}]};
+        }
+      }
+      if(!Object.keys(actionPatch).length&&data.spellbook===key&&data.level===rank&&data.atWill===exempt&&data.slotCost===count&&!data.domain&&data.preparation?.max===count&&data.preparation?.value===count)continue;
+      updates.push({_id:item.id,...actionPatch,'system.spellbook':key,'system.level':rank,'system.atWill':exempt,'system.slotCost':count,'system.domain':false,'system.preparation.max':count,'system.preparation.value':count});
     }
     const context={[ID]:{bookSync:true}};
     if(Object.keys(changed).length)await actor.update(changed,context);

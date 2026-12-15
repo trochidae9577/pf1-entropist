@@ -1,10 +1,10 @@
 import {ID,VERSION} from './rules.mjs';
 import {Controller,ask} from './controller.mjs';
-import {cleanImportedTalentDescriptions} from './adapter.mjs';
+import {cleanImportedTalentDescriptions,readState,transact,nativeBurnItem,restBook} from './adapter.mjs';
 import {escapeHTML as e} from './adapter.mjs';
 import {protectBurn,nativeRest} from './rest.mjs';
 import {bindSaveCard} from './saves.mjs';
-import {applyChronoDamage,configureBlastDamage} from './metakinesis.mjs';
+import {applyChronoDamage,configureBlastDamage,showInfusionDCs} from './metakinesis.mjs';
 let controller;
 const panels=new Map();
 function selectedActor(){return canvas?.tokens?.controlled?.[0]?.actor??game.user.character;}
@@ -25,6 +25,8 @@ class EntropistPanel extends LegacyApplication{
 async function open(actor=selectedActor()){
   if(!actor){const actors=Array.from(game.actors).filter(a=>a.isOwner&&a.type==='character');const data=await ask('选择熵术士角色',`<select name="actor">${actors.map(a=>`<option value="${a.id}">${e(a.name)}</option>`).join('')}</select>`);if(!data)return;actor=game.actors.get(data.actor);}
   if(!actor?.isOwner)throw new Error('请选中自己有权限控制的角色');
+  const s=readState(actor);
+  if(nativeBurnItem(actor)&&(s.nativeBurnPending!=null||(!s.nativeBurnLinked&&s.burn>0)))await transact(actor,current=>current);
   await cleanImportedTalentDescriptions(actor,controller.catalog.talents);
   await controller.syncBook(actor);
   let panel=panels.get(actor.uuid);if(!panel){panel=new EntropistPanel(actor);panels.set(actor.uuid,panel);}return panel.render(true);
@@ -56,8 +58,15 @@ Hooks.once('ready',async()=>{
     const response=await fetch(`modules/${ID}/data/catalog.json`);if(!response.ok)throw new Error('无法读取原力资料库');
     controller=new Controller(await response.json());
     Hooks.on('pf1CreateActionUse',configureBlastDamage);
+    Hooks.on('renderAttackDialog',showInfusionDCs);
     Hooks.on('preUpdateActor',protectBurn);
-    Hooks.on('pf1PreActorRest',nativeRest);
+    Hooks.on('pf1PreActorRest',(actor,options,update,items)=>{
+      if(nativeRest(actor,options,update,items)===false)return false;
+      restBook(actor,options,update,items,controller.catalog.talents);
+    });
+    Hooks.on('pf1ActorRest',actor=>{
+      if(actor.isOwner&&actor.getFlag(ID,'state'))void controller.syncBook(actor);
+    });
     Hooks.on('pf1PreDamageRoll',applyChronoDamage);
     game.modules.get(ID).api={open,daily:actor=>controller.daily(actor??selectedActor()),getDC:options=>import('./rules.mjs').then(m=>m.calculateDC(options)),controller,version:VERSION};
     controller.nativeBookAvailable=wrapOwnedUses();
@@ -71,7 +80,12 @@ Hooks.once('ready',async()=>{
         const actor=doc.documentName==='Actor'?doc:doc.actor??(doc.parent?.documentName==='Actor'?doc.parent:doc.parent?.actor);
         if(!actor)return;
         controller.refresh(actor);
-        if(userId===game.user.id&&!options?.[ID]?.bookSync)void controller.syncBook(actor);
+        if(hook==='deleteItem'&&userId===game.user.id&&actor.isOwner&&actor.getFlag(ID,'state')&&doc.getFlag(ID,'talentId')){
+          // Persist the cleaned preparation before this talent can be learned again.
+          void transact(actor,state=>state).then(()=>controller.syncBook(actor)).catch(error=>ui.notifications.error(error.message));
+          return;
+        }
+        if(userId===game.user.id&&options?.pf1?.action!=='rest'&&!options?.[ID]?.bookSync)void controller.syncBook(actor);
       });
     }
     Hooks.on('updateWorldTime',()=>{

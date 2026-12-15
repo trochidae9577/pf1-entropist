@@ -5,6 +5,49 @@ export function normalizedElements(talent){
   return [...new Set(talent.elements.flatMap(name=>aliases[name]??[name]))];
 }
 
+export function normalizeCatalog(talents){
+  const versions=new Map();
+  for(const t of talents){
+    if(t.name==='拂春风'&&t.en==='Autumn Blast')t.en='Spring Blast';
+    // The same text can occur in several element chapters. Preserve every saved ID.
+    const rules=t.body.replace(/^.*第三方出处.*$/gm,'').replace(/\s/g,'');
+    const key=JSON.stringify([t.name.replace(/[†‡*]/g,''),t.en.toLowerCase(),t.kind,t.level,[...t.elements].sort(),rules]);
+    if(!versions.has(key))versions.set(key,[]);
+    versions.get(key).push(t);
+  }
+  for(const entries of versions.values()){
+    if(entries.length<2)continue;
+    const ids=entries.map(t=>t.id);
+    for(const t of entries)t.equivalentIds=ids;
+  }
+  const byEnglish=new Map(talents.map(t=>[t.en?.toLowerCase(),t.name]));
+  const elements=new Map();
+  for(const t of talents.filter(t=>t.kind==='blast'&&!t.incomplete)){
+    for(const el of t.elements)elements.set(el,[...new Set([...(elements.get(el)??[]),t.name])]);
+  }
+  for(const t of talents){
+    // The translated headers conflict with both the effect text and its saving throw.
+    const correctedSave={Maelstrom:['意志','反射'],'Spore Infusion':['体质','强韧']}[t.en];
+    if(correctedSave&&t.save?.startsWith(correctedSave[0])){
+      t.originalSave=t.save;
+      t.save=t.save.replace(...correctedSave);
+      t.body=t.body.replace(t.originalSave,t.save);
+    }
+    const old=t.prerequisites??'';
+    let pre=old.replace(/([^、，,；;且或（）()\n]+)[（(]([a-z][a-z ,'-]+)[）)](?:通用原力)?/gi,(s,cn,en)=>byEnglish.get(en.trim().toLowerCase())??s)
+      .replace(/幻影映像〔原文写作phantom illusion〕/g,'幻影映像').replace(/控黏液/g,'泥怪控制').replace(/增距\s+注能/g,'增距');
+    if(t.en==='Temporal Preparation')pre=pre.replace('扭曲时流','扭曲时间线');
+    if(/^(?:任意|任何)\s*(?:一种\s*)?念袭$/.test(pre.trim()))pre='';
+    if(old&&old!==pre){t.originalPrerequisites=old;t.body=t.body.replace(old,pre||'无');}
+    t.prerequisites=pre;
+    if(!t.associated)continue;
+    const expanded=t.associated.replace(/(?<![\p{L}])([\p{Script=Han}]+)(?:[（(]([A-Za-z ]+)[）)])?(?:\\?\*)?(?![\p{L}])/gu,(s,term)=>elements.get(term)?.join('、')??s);
+    if(expanded!==t.associated){t.originalAssociated=t.associated;t.body=t.body.replace(t.associated,expanded);}
+    t.associated=expanded;
+  }
+  return talents;
+}
+
 export function blastKind(talent){
   const match=talent.body.match(/念袭(?:性质|类型)\s*[:：]?\s*(物理|能量)/);
   return match?.[1]==='能量'?'energy':match?.[1]==='物理'?'physical':null;
@@ -34,12 +77,13 @@ function qualifiesComposite(talent,active,focusElements,repeatedFocus){
   if(!talent.prerequisites)return false;
   const names=active.flatMap(blastNames);
   const requirement=talent.prerequisites.normalize('NFKC');
-  const primary=requirement.match(/(?:首要|主修)元素\s*\(([^()]+)\)/)?.[1];
+  const primary=requirement.match(/(?:首要元素|主修元素|元素专注)\s*\(([^()]+)\)/)?.[1];
   const expanded=requirement.match(/(?:元素扩展|扩展元素)\s*\(([^()]+)\)/)?.[1];
   if(primary&&primary===expanded&&primary!==repeatedFocus)return false;
   return matchPrerequisites(requirement,term=>{
-    if(names.includes(term))return true;
-    const focus=term.match(/^(首要元素|主修元素|元素扩展|扩展元素)\s*\(([^()]+)\)$/);
+    const name=term.replace(/\([a-z][^()]*\)$/i,'').trim();
+    if(names.includes(name))return true;
+    const focus=term.match(/^(首要元素|主修元素|元素专注|元素扩展|扩展元素)\s*\(([^()]+)\)$/);
     if(focus){
       if(focus[2]==='任意')return focusElements.length>1||!!repeatedFocus;
       return focusElements.includes(focus[2]);
@@ -91,7 +135,7 @@ export function availablePowers(state,level,catalog){
   }
 
   function grantComposites(elements,repeat,permanent){
-    const candidates=catalog.filter(t=>t.kind==='composite'&&!t.incomplete&&t.prerequisites);
+    const candidates=catalog.filter(t=>t.kind==='composite'&&!t.incomplete&&t.prerequisites&&(!t.equivalentIds||t.equivalentIds[0]===t.id));
     let active=[...result.values()].filter(g=>(!permanent||g.permanent)&&['blast','composite'].includes(g.talent.kind)).map(g=>g.talent);
     let remaining=candidates.filter(t=>!result.has(t.id));
     while(remaining.length){
@@ -150,7 +194,7 @@ function directMatch(infusion,blast){
   }
   if(infusion.en?.toLowerCase()==='foxfire infusion')return ['Blue Flame Blast','Fire Blast','Positive Blast'].includes(blast.en);
   return associated.replace(/\)\s+(?=[^()]+\()/g,'),').split(/[、,;；]|\s+或\s+|\bor\b/i).some(raw=>{
-    const term=raw.trim().toLowerCase().replace(/^(?:或者?|and\b|or\b)\s*/i,'');
+    const term=raw.trim().toLowerCase().replace(/^(?:或者?|且|and\b|or\b)\s*/i,'');
     const english=term.match(/\(([a-z ]+)\)/)?.[1];
     if(english&&blast.en?.toLowerCase()===english+' blast')return true;
     if(names.includes(term)||names.includes(term.replace(/\([^()]*\)/g,'').trim()))return true;
@@ -163,6 +207,10 @@ function directMatch(infusion,blast){
   });
 }
 
+export function learningAssociation(talent,blasts){
+  if(/^(?:任意|任何)(?:简易或复合)?(?:念袭)?$/.test((talent.associated??'').replace(/\s/g,'')))return null;
+  return infusionAvailability(talent,blasts);
+}
 export function infusionAvailability(talent,blasts){
   if(!['form','substance'].includes(talent.kind))return null;
   const names=blasts.filter(b=>matchesInfusion(talent,b)).map(b=>b.name);

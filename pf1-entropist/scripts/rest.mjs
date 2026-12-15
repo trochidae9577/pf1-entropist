@@ -1,5 +1,5 @@
 import {ID} from './rules.mjs';
-import {readState} from './adapter.mjs';
+import {nativeBurnItem,readState} from './adapter.mjs';
 
 export function clearBurn(state){
   return {...state,burn:0,burnNonlethal:0,roundBurn:0,roundKey:''};
@@ -18,10 +18,11 @@ export function protectBurn(actor,change,options){
   else hp.nonlethal=Math.max(floor,next);
 }
 
-export function nativeRest(actor,options,update){
+export function nativeRest(actor,options,update,itemUpdates=[]){
   if(options.hours<8||!actor.getFlag(ID,'state'))return;
   const state=readState(actor);
-  if(!state.burn&&!state.burnNonlethal)return;
+  const item=nativeBurnItem(actor);
+  if(!state.burn&&!state.burnNonlethal&&!item)return;
   const hp=actor.system.attributes.hp.nonlethal??0;
   if((state.burnNonlethal??0)>hp){
     ui.notifications.warn('当前瘀伤少于旧超载记录，请先在熵术士面板的整夜休息窗口核对剩余超载瘀伤，再执行 PF1 休息。');
@@ -32,5 +33,14 @@ export function nativeRest(actor,options,update){
   const remaining=Math.max(0,after-(state.burnNonlethal??0));
   delete update[key];
   foundry.utils.setProperty(update,key,remaining);
-  foundry.utils.setProperty(update,`flags.${ID}.state`,JSON.stringify(clearBurn(state)));
+  const cleared=clearBurn(state);
+  delete cleared.nativeBurnPending;
+  if(item){
+    const change=itemUpdates.find(i=>i._id===item.id)??{_id:item.id};
+    delete change['system.uses.value'];
+    foundry.utils.setProperty(change,'system.uses.value',0);
+    if(!itemUpdates.includes(change))itemUpdates.push(change);
+    cleared.nativeBurnLinked=true;
+  }
+  foundry.utils.setProperty(update,`flags.${ID}.state`,JSON.stringify(cleared));
 }

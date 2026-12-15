@@ -18,20 +18,22 @@ export function blastCost(blast,infusions,level,master,values){
   const mastery=Number(level>=19&&Object.hasOwn(masterOptions,master)&&meta[master]);
   const mode=values.gather??'none',limit=gatherLimit(level,mode);
   const other=integer(values.reduction??0,0,99,'其他减免');
-  const subtotal=base.net===null||infusion.net===null?null:base.net+infusion.net+metaCost-mastery;
+  const extra=integer(values.extraBurn??0,0,99,'追加超载');
+  const subtotal=base.net===null||infusion.net===null?null:base.net+infusion.net+metaCost-mastery+extra;
   const gathered=subtotal===null?null:Math.min(limit,subtotal);
   const auto=subtotal===null?null:Math.max(0,subtotal-gathered-other);
   const override=values.burn!=null&&values.burn!=='';
   const gross=override?integer(values.burn,0,99,'实际超载'):auto;
   const buffer=Number(values.buffer==='on'&&gross>0);
   const amount=gross===null?null:gross-buffer;
-  return {base,infusion,meta,metaCost,mastery,master,mode,limit,gathered,other,auto,override,amount,buffer};
+  return {base,infusion,extra,meta,metaCost,mastery,master,mode,limit,gathered,other,auto,override,amount,buffer};
 }
 
 export function costSummary(cost,level){
   const {base,metaCost,master,mastery,mode,limit,gathered,other,amount,override}=cost;
   const parts=[];
   if(base.limit)parts.push(`复合熟稔：念袭本体 ${base.cost??'按正文'}，减免上限 1，实付 ${base.net??'按正文'}`);
+  if(cost.extra)parts.push(`主动追加 ${cost.extra} 点超载`);
   if(metaCost)parts.push(`超念 ${metaCost} 点`);
   if(mastery)parts.push(`超念大师（${masterOptions[master]}）减 1 点`);
   if(mode!=='none')parts.push(`念力凝聚${level>=11?'（超聚合）':''}：${gatherActions[mode]}，${gathered===null?'最多减 '+limit:'实减 '+gathered} 点`);
